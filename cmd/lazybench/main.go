@@ -1,6 +1,7 @@
-// Command lazybench reads a PDF in one of three modes and reports time and memory.
+// Command lazybench reads PDFs in up to three modes and reports time and memory for each.
 //
 // It exists to compare the experimental LazyStreams and LazyObjects flags with the stock read.
+// Peak memory is a per-process figure, so lazybench runs itself once per file and mode.
 package main
 
 import (
@@ -9,7 +10,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +21,10 @@ import (
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/model"
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu/types"
 )
+
+var modes = []string{"eager", "streams", "objects"}
+
+const rowFormat = "  %-8s %9s %9s %9s %17s %8s %8s %6s  %s\n"
 
 // peakRSSMB returns the process's peak resident memory in MB.
 func peakRSSMB() int64 {
@@ -59,21 +67,28 @@ func contentStreams(ctx *model.Context, d types.Dict) ([]types.StreamDict, error
 	return sds, nil
 }
 
+type pageStats struct {
+	pages       int
+	largestPage int
+	largestMB   int64
+}
+
 // walk visits every page and its content stream dicts without loading stream bytes.
-func walk(c context.Context, ctx *model.Context) error {
+func walk(c context.Context, ctx *model.Context) (pageStats, error) {
+	var st pageStats
 	if err := ctx.EnsurePageCount(); err != nil {
-		return err
+		return st, err
 	}
-	var encoded, largest int64
-	largestPage := 0
+	st.pages = ctx.PageCount
+	var largest int64
 	for p := 1; p <= ctx.PageCount; p++ {
 		d, _, _, err := ctx.PageDict(c, p, false)
 		if err != nil {
-			return fmt.Errorf("page %d: %w", p, err)
+			return st, fmt.Errorf("page %d: %w", p, err)
 		}
 		sds, err := contentStreams(ctx, d)
 		if err != nil {
-			return fmt.Errorf("page %d: %w", p, err)
+			return st, fmt.Errorf("page %d: %w", p, err)
 		}
 		var pageBytes int64
 		for _, sd := range sds {
@@ -81,94 +96,166 @@ func walk(c context.Context, ctx *model.Context) error {
 				pageBytes += *sd.StreamLength
 			}
 		}
-		encoded += pageBytes
 		if pageBytes > largest {
-			largest, largestPage = pageBytes, p
+			largest, st.largestPage = pageBytes, p
 		}
 	}
-	fmt.Printf("walk:  pages=%d contentEncoded=%dMB largestPage=%d (%dMB encoded)\n",
-		ctx.PageCount, encoded>>20, largestPage, largest>>20)
-	return nil
+	st.largestMB = largest >> 20
+	return st, nil
 }
 
-func report(label string, start time.Time, ctx *model.Context) {
-	parsed, streams := 0, 0
-	var raw int64
+func configuration(mode string) *model.Configuration {
+	conf := model.NewDefaultConfiguration()
+	conf.LazyStreams = mode != "eager"
+	conf.LazyObjects = mode == "objects"
+	return conf
+}
+
+func write(c context.Context, ctx *model.Context, out string) error {
+	o, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	defer o.Close()
+	w := bufio.NewWriterSize(o, 1<<20)
+	if err := api.WriteContext(c, ctx, w); err != nil {
+		return err
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	return o.Close()
+}
+
+// measure reads one file in one mode and prints one table row. It reports whether every step succeeded.
+func measure(mode, in, out string) bool {
+	failed := func(step string, err error) bool {
+		fmt.Printf("  %-8s FAILED at %s: %v\n", mode, step, err)
+		return false
+	}
+	ms := func(d time.Duration) string { return fmt.Sprintf("%dms", d.Milliseconds()) }
+
+	f, err := os.Open(in)
+	if err != nil {
+		return failed("open", err)
+	}
+	defer f.Close()
+
+	c := context.Background()
+	start := time.Now()
+	ctx, err := api.ReadContext(c, f, configuration(mode))
+	if err != nil {
+		return failed("read", err)
+	}
+	read := time.Since(start)
+
+	st, err := walk(c, ctx)
+	if err != nil {
+		return failed("walk", err)
+	}
+	walked := time.Since(start)
+
+	// Count before the write, which parses whatever is still unparsed.
+	parsed := 0
+	var held int64
 	for _, e := range ctx.Table {
 		if e.Object == nil {
 			continue
 		}
 		parsed++
 		if sd, ok := e.Object.(types.StreamDict); ok {
-			streams++
-			raw += int64(len(sd.Raw))
+			held += int64(len(sd.Raw))
 		}
 	}
-	fmt.Printf("%s elapsed=%v objectsParsed=%d/%d streams=%d streamBytesHeld=%dMB peakRSS=%dMB\n",
-		label, time.Since(start).Round(time.Millisecond), parsed, len(ctx.Table), streams, raw>>20, peakRSSMB())
+	total := len(ctx.Table)
+
+	wrote := "-"
+	if out != "" {
+		if err := write(c, ctx, out); err != nil {
+			return failed("write", err)
+		}
+		wrote = ms(time.Since(start))
+	}
+
+	fmt.Printf(rowFormat, mode, ms(read), ms(walked), wrote,
+		fmt.Sprintf("%d/%d", parsed, total), fmt.Sprintf("%dMB", held>>20), fmt.Sprintf("%dMB", peakRSSMB()),
+		fmt.Sprint(st.pages), fmt.Sprintf("p%d %dMB", st.largestPage, st.largestMB))
+	return true
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: lazybench [-mode all|eager|streams|objects] [-outdir dir] file.pdf...")
+	flag.PrintDefaults()
 }
 
 func main() {
-	mode := flag.String("mode", "eager", "eager (stock read), streams (LazyStreams), or objects (LazyStreams and LazyObjects)")
-	out := flag.String("out", "", "also write the PDF to this path")
-	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: lazybench [-mode eager|streams|objects] [-out file.pdf] in.pdf")
-		flag.PrintDefaults()
-	}
+	mode := flag.String("mode", "all", "all, eager (stock read), streams (LazyStreams), or objects (LazyStreams and LazyObjects)")
+	outDir := flag.String("outdir", "", "also write each PDF to this directory, as <name>.<mode>.pdf")
+	child := flag.Bool("child", false, "internal: measure one file in one mode in this process")
+	out := flag.String("out", "", "internal: output path for -child")
+	flag.Usage = usage
 	flag.Parse()
-	if flag.NArg() != 1 {
-		flag.Usage()
+
+	run := modes
+	if *mode != "all" {
+		run = []string{*mode}
+		if *mode != "eager" && *mode != "streams" && *mode != "objects" {
+			usage()
+			os.Exit(2)
+		}
+	}
+	if flag.NArg() == 0 {
+		usage()
 		os.Exit(2)
 	}
 
-	conf := model.NewDefaultConfiguration()
-	switch *mode {
-	case "eager":
-	case "streams":
-		conf.LazyStreams = true
-	case "objects":
-		conf.LazyStreams = true
-		conf.LazyObjects = true
-	default:
-		flag.Usage()
-		os.Exit(2)
-	}
-
-	f, err := os.Open(flag.Arg(0))
-	if err != nil {
-		fail("open", err)
-	}
-	defer f.Close()
-
-	c := context.Background()
-	start := time.Now()
-	ctx, err := api.ReadContext(c, f, conf)
-	if err != nil {
-		fail("read", err)
-	}
-	report("read: ", start, ctx)
-
-	if err := walk(c, ctx); err != nil {
-		fail("walk", err)
-	}
-	report("walked", start, ctx)
-
-	if *out == "" {
+	if *child {
+		if !measure(*mode, flag.Arg(0), *out) {
+			os.Exit(1)
+		}
 		return
 	}
-	o, err := os.Create(*out)
+
+	self, err := os.Executable()
 	if err != nil {
-		fail("create", err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	w := bufio.NewWriterSize(o, 1<<20)
-	if err := api.WriteContext(c, ctx, w); err != nil {
-		fail("write", err)
+	if *outDir != "" {
+		if err := os.MkdirAll(*outDir, 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
-	if err := w.Flush(); err != nil {
-		fail("write", err)
+
+	failures := 0
+	for _, in := range flag.Args() {
+		size := "?"
+		if fi, err := os.Stat(in); err == nil {
+			size = fmt.Sprintf("%dMB", fi.Size()>>20)
+		}
+		fmt.Printf("%s (%s)\n", in, size)
+		fmt.Printf(rowFormat, "mode", "read", "walked", "wrote", "objects parsed", "held", "peakRSS", "pages", "largest page content")
+		for _, m := range run {
+			args := []string{"-child", "-mode", m}
+			if *outDir != "" {
+				name := strings.TrimSuffix(filepath.Base(in), filepath.Ext(in))
+				args = append(args, "-out", filepath.Join(*outDir, name+"."+m+".pdf"))
+			}
+			cmd := exec.Command(self, append(args, in)...)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if err := cmd.Run(); err != nil {
+				failures++
+				// A child that printed its own FAILED row exits 1; anything else died without one.
+				if ee, ok := err.(*exec.ExitError); !ok || ee.ExitCode() != 1 {
+					fmt.Printf("  %-8s FAILED: %v\n", m, err)
+				}
+			}
+		}
+		fmt.Println()
 	}
-	if err := o.Close(); err != nil {
-		fail("write", err)
+	if failures > 0 {
+		fmt.Printf("%d run(s) failed\n", failures)
+		os.Exit(1)
 	}
-	report("wrote ", start, ctx)
 }
