@@ -19,6 +19,7 @@ package pdfcpu
 import (
 	"context"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 
@@ -504,17 +505,35 @@ func writeArrayObject(c context.Context, ctx *model.Context, objNumber, genNumbe
 	return writeObject(ctx, objNumber, genNumber, a.PDFString())
 }
 
-func writeStream(w *model.WriteContext, sd types.StreamDict) (int64, error) {
+func streamSource(ctx *model.Context) io.ReadSeeker {
+	if ctx.Read == nil {
+		return nil
+	}
+	return ctx.Read.RS
+}
+
+func writeStream(w *model.WriteContext, rs io.ReadSeeker, sd types.StreamDict) (int64, error) {
 	b, err := fmt.Fprintf(w, "%sstream%s", w.Eol, w.Eol)
 	if err != nil {
 		return 0, fmt.Errorf("failed to write raw content: %w", err)
 	}
 
-	c, err := w.Write(sd.Raw)
+	var c int64
+	if sd.Raw == nil && rs != nil && *sd.StreamLength > 0 {
+		// The stream was never loaded: copy its bytes from the input.
+		if _, err := rs.Seek(sd.StreamOffset, io.SeekStart); err != nil {
+			return 0, fmt.Errorf("failed to write raw content: %w", err)
+		}
+		c, err = io.CopyN(w, rs, *sd.StreamLength)
+	} else {
+		var n int
+		n, err = w.Write(sd.Raw)
+		c = int64(n)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("failed to write raw content: %w", err)
 	}
-	if int64(c) != *sd.StreamLength {
+	if c != *sd.StreamLength {
 		return 0, fmt.Errorf("failed to write raw content: %d bytes written - streamlength:%d", c, *sd.StreamLength)
 	}
 
@@ -560,7 +579,7 @@ func writeStreamObject(ctx *model.Context, objNr, genNr int, sd types.StreamDict
 		return 0, 0, 0, err
 	}
 
-	b, err := writeStream(ctx.Write, sd)
+	b, err := writeStream(ctx.Write, streamSource(ctx), sd)
 	if err != nil {
 		return 0, 0, 0, err
 	}

@@ -306,6 +306,12 @@ type Configuration struct {
 	// Enable decoding of all streams (fontfiles, images..) for logging purposes.
 	DecodeAllStreams bool
 
+	// LazyStreams leaves stream bytes on the input and reads them when asked for.
+	LazyStreams bool
+
+	// LazyObjects parses an object when it is first dereferenced, not during Read.
+	LazyObjects bool
+
 	// Validate against ISO-32000: strict or relaxed.
 	ValidationMode int
 

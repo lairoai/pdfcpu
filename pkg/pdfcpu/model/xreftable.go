@@ -123,6 +123,9 @@ type PgAnnots map[AnnotationType]Annot
 
 // XRefTable represents a PDF cross reference table plus stats for a PDF file.
 type XRefTable struct {
+	// LoadObject parses an entry that Read left unparsed. Nil unless Read ran with LazyObjects.
+	LoadObject func(objNr int, entry *XRefTableEntry) error
+
 	Table               map[int]*XRefTableEntry
 	Size                *int               // from trailer dict.
 	MaxObjNr            int                // after reading in all objects from xRef table.

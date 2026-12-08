@@ -3939,6 +3939,14 @@ func loadStreamDict(c context.Context, ctx *model.Context, sd *types.StreamDict,
 	return nil
 }
 
+// LoadStream reads the encoded bytes of a stream that Read left on the input.
+func LoadStream(c context.Context, ctx *model.Context, sd *types.StreamDict, objNr, genNr int) error {
+	if sd.Raw != nil {
+		return nil
+	}
+	return loadStreamDict(c, ctx, sd, objNr, genNr, false)
+}
+
 func updateBinaryTotalSize(ctx *model.Context, o types.Object) {
 	var streamLength *int64
 	switch o := o.(type) {
@@ -4004,7 +4012,16 @@ func dereferenceAndLoad(c context.Context, ctx *model.Context, objNr int, entry 
 	}
 
 	if sd, ok := o.(types.StreamDict); ok {
-		if err = loadStreamDict(c, ctx, &sd, objNr, *entry.Generation, false); err != nil {
+		lazy := false
+		if ctx.LazyStreams && ctx.EncKey == nil {
+			if err = ensureIndirectStreamLength(c, ctx, &sd, false); err != nil {
+				return err
+			}
+			lazy = sd.StreamLength != nil && *sd.StreamLength >= 0 && sd.StreamOffset+*sd.StreamLength <= ctx.Read.FileSize
+		}
+		if lazy {
+			ctx.Read.BinaryTotalSize += *sd.StreamLength
+		} else if err = loadStreamDict(c, ctx, &sd, objNr, *entry.Generation, false); err != nil {
 			return err
 		}
 		entry.Object = sd
@@ -4367,7 +4384,12 @@ func dereferenceXRefTable(c context.Context, ctx *model.Context) error {
 	}
 
 	// For each xRefTableEntry assign a Object either by parsing from file or pointing to a decompressed object.
-	if err := dereferenceObjects(c, ctx); err != nil {
+	if ctx.LazyObjects {
+		ctx.MaxObjNr = maxObjectNumber(xRefTable.Table)
+		xRefTable.LoadObject = func(objNr int, entry *model.XRefTableEntry) error {
+			return dereferenceObjectEntry(c, ctx, objNr, entry)
+		}
+	} else if err := dereferenceObjects(c, ctx); err != nil {
 		return err
 	}
 

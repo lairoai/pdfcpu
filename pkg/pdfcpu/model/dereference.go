@@ -109,6 +109,12 @@ func (xRefTable *XRefTable) indRefToObject(ir *types.IndirectRef, decodeLazy boo
 		return nil, 0, nil
 	}
 
+	if entry.Object == nil && xRefTable.LoadObject != nil {
+		if err := xRefTable.LoadObject(int(ir.ObjectNumber), entry); err != nil {
+			return nil, 0, err
+		}
+	}
+
 	if l, ok := entry.Object.(types.LazyObjectStreamObject); ok && decodeLazy {
 		ob, err := l.DecodedObject(context.TODO())
 		if err != nil {
